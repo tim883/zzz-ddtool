@@ -353,6 +353,8 @@ class Runner:
         self._last_wait_id: str | None = None
         #: 首档 seed 建立时的暂停代次（open_upgrade 完成时刻；§6.2 首档接续证据）。
         self._upgrade_entry_generation: int | None = None
+        # 退回仓库已认页的帧和暂停代次，供强化后恢复一次性复用。
+        self._warehouse_return: tuple[QImage, int | None] | None = None
         #: 当前正在计时的 disc_total 区间句柄（供内部方法补 input_sent/result）。
         self._disc_span = None
         #: §9.2 逐任务执行记录（job_index/skipped/processed/end_reason），每轮 run 重建。
@@ -1509,6 +1511,7 @@ class Runner:
         self._job_max_discs = self.preset.max_discs
         self._status_lines = []
         self._state = None
+        self._warehouse_return = None
         self._restored_scan = None
         self._restored_scan_reused = False
         self._tail_slots_confirmed = False
@@ -2527,6 +2530,7 @@ class Runner:
             # 进强化页前保存恢复点（spec §6.3.1）；连续升阶途中沿用同一恢复点，
             # 强化后的焦点不覆盖它。
             state.begin_upgrade(cell.global_index)
+            self._warehouse_return = None
             if self._enter_upgrade_page(hwnd, before=disc):
                 self._verified_upgrade_level = self._upgrade_loop(
                     hwnd,
@@ -2729,11 +2733,12 @@ class Runner:
             self._last_count, tuple(ordered), dict(skips),
         )
 
-    def _recovery_summary(self, image, state, cache, lines=None) -> None:
+    def _recovery_summary(self, image, state, cache, lines=None, *, page_confirmed=False) -> None:
         """只核对页面、尺寸与标题数量；不读全网格等级/状态。
 
         lines：调用方已经读过列表区域时传进来，本函数不再补一次数量区识别
         （``COUNT_AREA`` 整块落在 ``layout.LABEL_SCAN_AREA`` 里）。不传则保持原行为。
+        page_confirmed 仅用于已经确认是仓库页的同一帧。
         """
         from zzz_ddtool.ocr import read_rect
 
@@ -2741,7 +2746,7 @@ class Runner:
             raise RunnerError("恢复缓存任务或筛选签名已变化，停止任务链")
         if (image.width(), image.height()) != (cache.width, cache.height):
             raise NavigationError("恢复时窗口尺寸改变，缓存坐标不可用")
-        if not is_page(image, DRIVE_DISC):
+        if not page_confirmed and not is_page(image, DRIVE_DISC):
             raise NavigationError("恢复时未确认驱动盘仓库页")
         if cache.total is not None:
             if lines is None:
@@ -2823,19 +2828,42 @@ class Runner:
     def _restore_position(self, hwnd: int, state: TraversalState, cells=None, *, cache=None) -> None:
         """强化改变排序后回到仓库并继续（spec §5.3、§6.3.5；改造方案 §5.2、§6）。
 
-        有本批缓存时，单屏只确认页面/尺寸/数量，长列表置顶返回保存视口后只核对
-        单列标签位置；复用未处理候选，不再扫描全网格等级/状态。
+        有本批缓存时，长列表首屏复用强化前的顶部位置和回仓库确认帧；其他长列表视口
+        置顶后返回保存位置。单屏只确认页面/尺寸/数量。各路径复用未处理候选。
         缓存缺失或简查证据不足才走原有重扫分支；不支持成员退出。
 
         cells：进入强化前的格位，供异常后备复核；cache 为本批已确认的恢复缓存。
         """
-        if state.resume_point is None:
+        saved = state.resume_point
+        if saved is None:
             raise RunnerError("强化后没有保存的恢复点，停止任务链")
-        self._checkpoint()
+        generation = self._checkpoint()
+        returned = self._warehouse_return
+        self._warehouse_return = None
         if cache is not None:
             if (state.job_id, state.filter_signature) != (cache.job_id, cache.filter_signature):
                 raise RunnerError("恢复缓存任务或筛选签名已变化，停止任务链")
             if state.viewport_mode != VIEWPORT_SINGLE_SCREEN:
+                # 已在顶部时，强化盘只会前移；未处理后缀仍在原视口（G03/G04）。
+                if (
+                    saved.at_top
+                    and saved.viewport_top_row0 == 0
+                    and saved.row_phase_px == 0.0
+                    and returned is not None
+                    and returned[1] == generation
+                ):
+                    image, _ = returned
+                    try:
+                        self._recovery_summary(image, state, cache, page_confirmed=True)
+                    except NavigationError as exc:
+                        self.log.warning("顶部恢复无法复用回仓库帧：%s", exc)
+                    else:
+                        state.confirm_viewport(
+                            saved.viewport_top_row0, saved.row_phase_px,
+                            at_top=saved.at_top, at_bottom=saved.at_bottom,
+                        )
+                        self._reuse_recovery_cache(state, cache, image)
+                        return
                 self._restore_position_via_top(hwnd, state, cache=cache)
                 return
             for attempt in range(max(1, self.preset.ocr_retry)):
@@ -3426,6 +3454,7 @@ class Runner:
         未发 Esc 就没有等待。层级枚举由 ``_return_layer`` 提供（错页直接抛 RunnerError）。
         """
         esc_count = unknown_count = 0
+        generation = self._checkpoint()
         image, _page, *_ = self._grab(allow_esc=False)
         while True:
             self._checkpoint()
@@ -3436,6 +3465,7 @@ class Runner:
                 self.trace.fail("esc", "esc", reason, image=image)
                 raise RunnerError(reason)
             if layer == "warehouse":
+                self._warehouse_return = (image, generation)
                 self.log.info("warehouse confirmed after %d esc, keep sidebar open", esc_count)
                 return True
             if layer == "unknown":
@@ -3446,6 +3476,7 @@ class Runner:
                     self.trace.fail("unknown", "esc", reason, image=image)
                     raise RunnerError(reason)
                 time.sleep(0.2)
+                generation = self._checkpoint()
                 image, _page, *_ = self._grab(allow_esc=False)
                 continue
             unknown_count = 0
@@ -3471,6 +3502,7 @@ class Runner:
                 self.trace.fail(layer, "esc", reason, image=image)
                 raise RunnerError(reason)
             image = result.frame
+            generation = result.pause_generation
 
     def _click_text(self, hwnd: int, lines, needle: str, region_desc: str, tag: str, image=None):
         """在 OCR 结果里找含 needle 的行并点中心；命中返回释放回执，落空存图返回 None。"""

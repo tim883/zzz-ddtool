@@ -25,6 +25,7 @@ from zzz_ddtool.patterns import enumerate_filtered
 from zzz_ddtool.taskcards import effective_weights
 from zzz_ddtool.hotkeys import HotkeyController, RunnerStopped
 from zzz_ddtool.navigation import Environment, NavProfile, ScrollSend
+from zzz_ddtool.readiness import WaitResult
 from zzz_ddtool.runner import Runner, RunnerError
 from zzz_ddtool.traversal import (
     VIEWPORT_SCROLLING,
@@ -2210,7 +2211,7 @@ def test_restore_single_screen_stops_chain_on_member_change(offline_runner, monk
     offline_runner["reset_to_top"].assert_not_called()
 
 
-def _cached_recovery(runner, *, long=False):
+def _cached_recovery(runner, *, long=False, at_top=False):
     runner._profile = fake_profile()
     runner._origin_center_y = 267.0
     runner._row_pitch = 175.0
@@ -2219,10 +2220,11 @@ def _cached_recovery(runner, *, long=False):
         state = _state()
         state.restore_request_limit_rows = max_restore_rows(20)
         state.mark_viewport_mode(VIEWPORT_SCROLLING)
-        state.confirm_viewport(10, 50.0, row_pitch_px=175.0)
-        state.next_index = 100
-        state.begin_upgrade(100)
-        cells = [make_cell(row, col, row - 10) for row in range(10, 14) for col in range(9)]
+        top, phase = (0, 0.0) if at_top else (10, 50.0)
+        state.confirm_viewport(top, phase, row_pitch_px=175.0, at_top=at_top)
+        state.next_index = top * 9 + 10
+        state.begin_upgrade(state.next_index)
+        cells = [make_cell(row, col, row - top) for row in range(top, top + 4) for col in range(9)]
         runner._last_count = 200
         skips = {90: "已锁定", 103: "已锁定"}
     else:
@@ -2295,6 +2297,7 @@ def test_recovery_summary_reuses_given_lines(monkeypatch):
 def test_long_recovery_reuses_candidates_and_half_row_position(offline_runner, monkeypatch):
     runner = Runner(Preset(), hotkeys=False)
     state, cells, cache = _cached_recovery(runner, long=True)
+    runner._warehouse_return = (blank_image(), None)
     monkeypatch.setattr(runner, "_recovery_summary", Mock())
     # 恢复只抓一帧并读一次列表区域：位置简查必须用这一帧的行，不得自己再抓再认。
     # 保存视口带半行相位（50），所以列行必须与同一相位自洽。
@@ -2320,6 +2323,44 @@ def test_long_recovery_reuses_candidates_and_half_row_position(offline_runner, m
     # 一次恢复尝试只抓一帧、整幅列表区域只识别一次。
     assert grab.call_count == 1
     read_lines.assert_not_called()
+
+
+@pytest.mark.parametrize("total_after", [200, 199])
+def test_long_recovery_at_top_reuses_return_frame(offline_runner, monkeypatch, total_after):
+    runner = Runner(Preset(), hotkeys=False)
+    state, cells, cache = _cached_recovery(runner, long=True, at_top=True)
+    state.invalidate_position()
+    image = blank_image()
+    grab = Mock(return_value=(blank_image(), "unknown", "test", 1))
+    monkeypatch.setattr(runner, "_grab", grab)
+    monkeypatch.setattr(runner, "_return_layer", lambda frame: "warehouse" if frame is image else "preview")
+    monkeypatch.setattr(runner, "_wait_ready", Mock(return_value=WaitResult(
+        frame=image, disc=None, active_ms=680.0, samples=2, pause_generation=None,
+    )))
+    assert runner._esc_back_to_grid(1) is True
+
+    for target, name in ((runner_module, "is_page"), (runner_module, "measure_layout"),
+                         (runner_module, "scroll_rows"), (runner, "_grab_label_frame"),
+                         (runner, "_scan_cells")):
+        monkeypatch.setattr(target, name, Mock(side_effect=AssertionError(name)))
+    read_count = Mock(return_value=fake_label_lines(total_after))
+    monkeypatch.setattr(ocr_module, "read_rect", read_count)
+
+    if total_after == 200:
+        runner._restore_position(1, state, cells, cache=cache)
+        assert state.position_valid and state.at_top and state.resume_point is None
+        assert state.next_index == 11 and state.work_batch_count == 1
+        assert runner._restored_scan_reused
+        assert runner._restored_scan[0][11].global_index == 11
+    else:
+        with pytest.raises(RunnerError, match="数量 200 → 199"):
+            runner._restore_position(1, state, cells, cache=cache)
+        assert state.resume_point is not None and runner._restored_scan is None
+
+    grab.assert_called_once()
+    read_count.assert_called_once_with(image, runner_module.COUNT_AREA)
+    offline_runner["press_key_once"].assert_called_once_with(1, runner_module.VK_ESCAPE)
+    offline_runner["reset_to_top"].assert_not_called()
 
 
 @pytest.mark.parametrize("change", ["job", "filter"])
